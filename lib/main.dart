@@ -11,7 +11,8 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const model = 'gpt-6-astra';
+const defaultBase = 'https://api.openai.com/v1';
+const defaultModel = 'gpt-6-astra';
 const maxHistory = 20;
 const instructions = '''
 Kamu asisten AI untuk coding dan tanya jawab. Jawab langsung ke inti, dalam bahasa yang dipakai pengguna.
@@ -59,51 +60,51 @@ List<Part> parse(String s) {
 
 // ---------- API ----------
 
-Future<String> ask(String key, List<Msg> history) async {
+Future<String> ask(
+    String key, String base, String model, List<Msg> history) async {
   final recent = history.length > maxHistory
       ? history.sublist(history.length - maxHistory)
       : history;
-  final input = <Map<String, dynamic>>[];
+  final messages = <Map<String, dynamic>>[
+    {'role': 'system', 'content': instructions},
+  ];
   for (final m in recent) {
     if (!m.user) {
-      input.add({'role': 'assistant', 'content': m.text});
-      continue;
-    }
-    final content = <Map<String, dynamic>>[];
-    if (m.text.isNotEmpty) content.add({'type': 'input_text', 'text': m.text});
-    if (m.image != null) {
+      messages.add({'role': 'assistant', 'content': m.text});
+    } else if (m.image == null) {
+      messages.add({'role': 'user', 'content': m.text});
+    } else {
       final b64 = base64Encode(await File(m.image!).readAsBytes());
       final mime = m.image!.endsWith('.png') ? 'png' : 'jpeg';
-      content.add({
-        'type': 'input_image',
-        'image_url': 'data:image/$mime;base64,$b64',
+      messages.add({
+        'role': 'user',
+        'content': <Map<String, dynamic>>[
+          if (m.text.isNotEmpty) {'type': 'text', 'text': m.text},
+          {
+            'type': 'image_url',
+            'image_url': {'url': 'data:image/$mime;base64,$b64'},
+          },
+        ],
       });
     }
-    input.add({'role': 'user', 'content': content});
   }
 
+  final url = '${base.replaceAll(RegExp(r'/+$'), '')}/chat/completions';
   final res = await http
       .post(
-        Uri.parse('https://api.openai.com/v1/responses'),
+        Uri.parse(url),
         headers: {
           'Authorization': 'Bearer $key',
           'Content-Type': 'application/json',
         },
-        body: jsonEncode(
-            {'model': model, 'instructions': instructions, 'input': input}),
+        body: jsonEncode({'model': model, 'messages': messages}),
       )
       .timeout(const Duration(minutes: 5));
   final body = utf8.decode(res.bodyBytes);
   if (res.statusCode != 200) throw 'Error ${res.statusCode}: $body';
 
-  final buf = StringBuffer();
-  for (final o in jsonDecode(body)['output'] as List) {
-    if (o['type'] != 'message') continue;
-    for (final c in o['content'] as List) {
-      if (c['type'] == 'output_text') buf.write(c['text']);
-    }
-  }
-  return buf.toString();
+  final content = jsonDecode(body)['choices'][0]['message']['content'];
+  return content is String ? content : '';
 }
 
 // ---------- File ----------
@@ -162,6 +163,8 @@ class _ChatPageState extends State<ChatPage> {
   late SharedPreferences prefs;
   List<Msg> msgs = [];
   String key = '';
+  String base = defaultBase;
+  String modelName = defaultModel;
   String? pending;
   bool loading = false;
 
@@ -172,6 +175,8 @@ class _ChatPageState extends State<ChatPage> {
       prefs = p;
       setState(() {
         key = p.getString('key') ?? '';
+        base = p.getString('base') ?? defaultBase;
+        modelName = p.getString('model') ?? defaultModel;
         final raw = p.getString('chat');
         if (raw != null) {
           msgs = (jsonDecode(raw) as List)
@@ -197,21 +202,39 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> settings() async {
-    final c = TextEditingController(text: key);
+    final k = TextEditingController(text: key);
+    final u = TextEditingController(text: base);
+    final m = TextEditingController(text: modelName);
     await showDialog<void>(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('API key OpenAI'),
-        content: TextField(
-          controller: c,
-          obscureText: true,
-          decoration: const InputDecoration(hintText: 'sk-...'),
+        title: const Text('Pengaturan API'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: u,
+              decoration: const InputDecoration(labelText: 'Base URL'),
+            ),
+            TextField(
+              controller: m,
+              decoration: const InputDecoration(labelText: 'Nama model'),
+            ),
+            TextField(
+              controller: k,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: 'API key'),
+            ),
+          ]),
         ),
         actions: [
           TextButton(
             onPressed: () async {
-              key = c.text.trim();
+              key = k.text.trim();
+              base = u.text.trim().isEmpty ? defaultBase : u.text.trim();
+              modelName = m.text.trim().isEmpty ? defaultModel : m.text.trim();
               await prefs.setString('key', key);
+              await prefs.setString('base', base);
+              await prefs.setString('model', modelName);
               if (mounted) Navigator.pop(context);
             },
             child: const Text('Simpan'),
@@ -244,7 +267,7 @@ class _ChatPageState extends State<ChatPage> {
       loading = true;
     });
     try {
-      final reply = await ask(key, msgs);
+      final reply = await ask(key, base, modelName, msgs);
       msgs.add(Msg(false, reply));
       await save();
     } catch (e) {
